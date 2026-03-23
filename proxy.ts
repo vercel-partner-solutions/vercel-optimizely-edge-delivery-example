@@ -3,7 +3,6 @@ import { HTMLRewriter } from "htmlrewriter";
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 
-const BYPASS_HEADER = "x-optly-proxy-bypass";
 const VMAP_COOKIE_MARKER = "$$VMAP";
 
 const DUMMY_HTML = "<!DOCTYPE html><html><head></head><body></body></html>";
@@ -87,10 +86,6 @@ function shouldHandleRequest(request: NextRequest) {
     return false;
   }
 
-  if (request.headers.get(BYPASS_HEADER) === "1") {
-    return false;
-  }
-
   const accept = request.headers.get("accept")?.toLowerCase() ?? "";
   return accept.includes("text/html");
 }
@@ -100,7 +95,7 @@ function hasVmapCookie(request: NextRequest): boolean {
   return cookieHeader.includes(VMAP_COOKIE_MARKER);
 }
 
-function getOptions(control: Response): Options {
+function getPreflightOptions(control: Response): Options {
   const env = process.env.OPTLY_ENV?.trim() === "dev" ? "dev" : "prod";
   const fallback = process.env.OPTLY_FALLBACK?.trim() || "error";
   const logLevel = process.env.OPTLY_LOG_LEVEL?.trim() || "info";
@@ -134,12 +129,15 @@ function getSetCookieHeaders(headers: Headers): string[] {
   return raw ? [raw] : [];
 }
 
+/**
+ * Extract `name=value` pairs from Set-Cookie headers, suitable for
+ * merging into an outgoing `cookie` request header.
+ */
 function extractCookiePairs(headers: Headers): string {
   const setCookies = getSetCookieHeaders(headers);
   const pairs: string[] = [];
 
   for (const header of setCookies) {
-    // Set-Cookie format: name=value; attributes...
     const nameValue = header.split(";")[0]?.trim();
 
     if (nameValue) {
@@ -156,78 +154,78 @@ function mergeCookies(existing: string, additional: string): string {
   return `${existing}; ${additional}`;
 }
 
+/**
+ * Assign-only proxy.
+ *
+ * On first visit (no VMAP cookie), runs a preflight decision call against
+ * a dummy HTML document to force Optimizely to evaluate audiences and
+ * assign a variation. The resulting assignment cookies are:
+ *
+ *   1. Forwarded upstream via request headers so the page render can read
+ *      them immediately (first-request variation rendering).
+ *   2. Set on the outgoing response so the browser persists them for
+ *      subsequent requests.
+ *
+ * On repeat visits, the visitor already has VMAP cookies and the proxy
+ * passes the request through with no additional work.
+ *
+ * This proxy does NOT fetch the rendered page or transform the response
+ * HTML. Variation rendering is handled entirely by the app's page-layer
+ * contract (see lib/optimizely/ and app/page.tsx).
+ */
 export async function proxy(request: NextRequest): Promise<Response> {
   if (!shouldHandleRequest(request)) {
     return NextResponse.next();
   }
 
-  const isFirstVisit = !hasVmapCookie(request);
-  let decisionCookies = "";
-
-  if (isFirstVisit) {
-    const dummyControl = new Response(DUMMY_HTML, {
-      status: 200,
-      headers: { "content-type": "text/html; charset=utf-8" },
-    });
-    withSetCookieCompat(dummyControl.headers);
-
-    const preflight = await applyExperiments(
-      request,
-      SDK_CONTEXT,
-      getOptions(dummyControl),
-    );
-    decisionCookies = extractCookiePairs(preflight.headers);
+  // Repeat visit: cookies already present, pass through.
+  if (hasVmapCookie(request)) {
+    return NextResponse.next();
   }
 
-  const existingCookies = request.headers.get("cookie") ?? "";
-  const mergedCookieHeader = isFirstVisit
-    ? mergeCookies(existingCookies, decisionCookies)
-    : existingCookies;
-
-  const controlHeaders = new Headers(request.headers);
-  controlHeaders.set(BYPASS_HEADER, "1");
-  controlHeaders.set("accept-encoding", "identity");
-  if (mergedCookieHeader) {
-    controlHeaders.set("cookie", mergedCookieHeader);
-  }
-
-  const controlRequest = new Request(request.url, {
-    method: "GET",
-    headers: controlHeaders,
-    redirect: "manual",
+  // First visit: run preflight to get assignment cookies.
+  const dummyControl = new Response(DUMMY_HTML, {
+    status: 200,
+    headers: { "content-type": "text/html; charset=utf-8" },
   });
+  withSetCookieCompat(dummyControl.headers);
 
-  const controlResponse = await fetch(controlRequest);
-  withSetCookieCompat(controlResponse.headers);
-  const control = controlResponse;
-
-  const enrichedHeaders = new Headers(request.headers);
-
-  if (isFirstVisit) {
-    enrichedHeaders.set("cookie", mergedCookieHeader);
-  }
-
-  const enrichedRequest = new Request(request.url, {
-    method: request.method,
-    headers: enrichedHeaders,
-  });
-
-  const transformed = await applyExperiments(
-    enrichedRequest,
+  const preflight = await applyExperiments(
+    request,
     SDK_CONTEXT,
-    getOptions(control),
+    getPreflightOptions(dummyControl),
   );
 
-  const headers = new Headers(transformed.headers);
-  headers.delete("content-encoding");
-  headers.delete("content-length");
-  headers.delete("etag");
+  const decisionCookiePairs = extractCookiePairs(preflight.headers);
 
-  return new Response(transformed.body, {
-    status: transformed.status,
-    statusText: transformed.statusText,
-    headers,
+  if (!decisionCookiePairs) {
+    // No assignment produced (e.g. no active experiments). Pass through.
+    return NextResponse.next();
+  }
+
+  // Forward assignment cookies upstream so the page render sees them
+  // on this same request.
+  const existingCookies = request.headers.get("cookie") ?? "";
+  const mergedCookieHeader = mergeCookies(existingCookies, decisionCookiePairs);
+
+  const requestHeaders = new Headers(request.headers);
+  requestHeaders.set("cookie", mergedCookieHeader);
+
+  const response = NextResponse.next({
+    request: {
+      headers: requestHeaders,
+    },
   });
+
+  // Set assignment cookies on the outgoing response so the browser
+  // persists them for subsequent requests.
+  const setCookieHeaders = getSetCookieHeaders(preflight.headers);
+
+  for (const setCookie of setCookieHeaders) {
+    response.headers.append("set-cookie", setCookie);
+  }
+
+  return response;
 }
 
 export const config = {

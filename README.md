@@ -31,22 +31,21 @@ There are two layers: the **proxy** (`proxy.ts`) and the **page** (`app/page.tsx
 
 In Next.js 16, `proxy.ts` uses the Node.js runtime. On Vercel, this means the proxy logic runs as a serverless function deployed globally across regions. It executes on every matching request at the network boundary, before route rendering and before the response cache is checked, with full access to standard Node.js request APIs. It is high-performance globally distributed serverless request handling.
 
-### Proxy layer (`proxy.ts`)
+### Proxy layer (`proxy.ts`) -- assign-only
 
-`proxy.ts` is a Next.js Proxy (the successor to Middleware in Next.js 16) that intercepts requests server-side before route rendering begins:
+`proxy.ts` is a Next.js Proxy (the successor to Middleware in Next.js 16) that intercepts HTML GET requests before route rendering begins. It handles assignment only -- it does not fetch or transform the page HTML.
 
-1. **Intercept** -- `proxy.ts` receives the incoming request. Non-HTML requests and prefetches are passed through untouched.
-2. **Decide (first visit)** -- If the visitor has no existing assignment cookies, the proxy runs a preflight: it calls `applyExperiments` against a dummy HTML document to force Optimizely to evaluate audiences and assign a variation. This produces sticky `Set-Cookie` headers (VMAP cookies) containing the assignment.
-3. **Forward cookies** -- The proxy merges the new assignment cookies into the request's `cookie` header so the downstream Next.js render sees them.
-4. **Fetch control** -- The proxy makes an internal fetch to your Next.js app (with a bypass header to avoid recursion) to get the server-rendered control HTML. Because the assignment cookies are forwarded, React server components can read them during this render.
-5. **Transform** -- The proxy passes the control HTML through `applyExperiments` again, this time for real. The SDK applies variation-specific HTML transforms (element mutations, script injection) to the response body.
-6. **Return** -- The fully transformed HTML, with assignment cookies attached, is returned to the browser.
+**First visit** (no VMAP cookie present):
 
-On **repeat visits**, the visitor already has VMAP cookies, so step 2 is skipped -- the proxy reads the existing assignment and proceeds directly to fetch + transform.
+1. **Preflight** -- The proxy calls `applyExperiments` against a dummy HTML document to force Optimizely to evaluate audiences and assign a variation. This produces sticky `Set-Cookie` headers (VMAP cookies) containing the assignment.
+2. **Forward upstream** -- The assignment cookies are merged into the request headers via `NextResponse.next({ request: { headers } })` so the downstream page render sees them immediately on this same request.
+3. **Set on response** -- The same `Set-Cookie` headers are set on the outgoing response so the browser persists them for subsequent requests.
+
+**Repeat visits** (VMAP cookie already present):
+
+The proxy passes the request through with no additional work. The page reads the existing assignment cookies directly.
 
 ### Page layer (`app/page.tsx` + `lib/optimizely/`)
-
-The page renders inside the internal fetch the proxy makes (step 4 above). It does not call Optimizely directly. Instead, it reads the assignment the proxy already made:
 
 1. **Read cookies** -- `app/page.tsx` calls `cookies()` and passes the cookie store to `getDecisionContext()` (`lib/optimizely/cookies.ts`), which parses the VMAP cookies into a structured `DecisionContext` containing the visitor's assigned variation IDs.
 2. **Resolve copy** -- The page calls `resolveCopyField(context, field)` (`lib/optimizely/content.ts`) for each experimented field. This function looks up the assigned variation ID from the context, fetches the Optimizely datafile (cached server-side with a configurable TTL), and extracts the marketer-authored copy value for that variation and field selector.
@@ -77,7 +76,7 @@ This repo addresses that with a shared decision contract: the proxy performs dec
 
 ## Files
 
-- `proxy.ts` -- request interception, first-visit preflight, control fetch, variation transform via `applyExperiments`.
+- `proxy.ts` -- request interception, first-visit preflight assignment via `applyExperiments`, cookie forwarding.
 - `lib/optimizely/cookies.ts` -- parse sticky VMAP cookies from the assignment.
 - `lib/optimizely/resolver.ts` -- resolve the assigned variation ID for an experiment.
 - `lib/optimizely/config.ts` -- locked copy field contract (key + selectors + defaults).
@@ -114,8 +113,7 @@ Any of the mitigations Optimizely documents are valid approaches -- this repo is
 
 - `htmlrewriter`
   - https://github.com/remorses/htmlrewriter
-  - `@optimizely/edge-delivery` uses an `HTMLRewriter` API for HTML transforms. This package provides a compatible implementation that works in Node runtime on Vercel.
-  - Without it, Optimizely can still make decisions but cannot apply the HTML rewrite pipeline that edge delivery depends on.
+  - `@optimizely/edge-delivery` requires an `HTMLRewriter` implementation as part of its options interface. This package provides a compatible implementation that works in Node runtime on Vercel. It is used during the preflight decision call even though this repo does not use the full HTML transform pipeline.
 
 - `next`
   - https://nextjs.org/docs
